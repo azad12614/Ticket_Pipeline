@@ -4,14 +4,14 @@ flowchart TB
     end
 
     subgraph Ops["Ops Interface"]
-        MR[Manual Retry — Ops UI Inspect & Requeue]
+        MR[Manual Retry — POST /tickets/:id/retry]
     end
 
     subgraph API["Express API Layer (src/)"]
         R[Routes POST /tickets POST /tickets/retry/:ticketId GET /tickets GET /tickets/:id]
-        SH[Startup checks DB & SQS]
         Ctrl[Controllers]
         SV[Services Ticket · AI · Notify]
+        SH[Startup checks DB & SQS]
     end
 
     subgraph DB["PostgreSQL"]
@@ -45,7 +45,7 @@ flowchart TB
 
     subgraph RealTime["Socket.io Layer"]
         IO[Socket.io Server]
-        NS[notifyService LISTEN -> pg_notify Realtime events]
+        NS[notifyService pg_notify → LISTEN → emit]
         R1[Socket.io Room ticket id]
     end
 
@@ -75,14 +75,20 @@ flowchart TB
     PO -->|21 Read| TP
     PO -->|22 Update| TP
     PO -->|23 Write| TE
+    W -->|24 queued↔processing↔completed↔failed| T
 
-    PO -->|24 Retry| RT
-    RT -->|25 Visibility Timeout| MQ
-    MQ -->|26 After 3 failures RedrivePolicy| DLQ
-    DLQ -->|27 Long-poll| DLQC
-    DLQC -->|28 failTicket| T
-    DLQC -->|29 dlq_routed event| TE
-    MR -->|30 Requeue via API| R
+    PO -->|25 Retry| RT
+    RT -->|26 Visibility Timeout| MQ
+    MQ -->|27 After 3 failures RedrivePolicy| DLQ
+    DLQ -->|28 Long-poll| DLQC
+    DLQC -->|29 failTicket| T
+    DLQC -->|30 dlq_routed event| TE
+    DLQC -->|31 autoReplay optional| MQ
+    MR -->|32 Requeue via API| R
+    SH -->|checks on startup| T
+    SH -->|checks on startup| MQ
+    R -->|serves WebSocket| IO
+    IO --> R1
 
     style R1 fill:#e1f5fe
     style MQ fill:#fff3e0
@@ -104,6 +110,8 @@ flowchart TB
     style G2 fill:#ffffff,color:#000,stroke:#333
     style IO fill:#ffffff,color:#000,stroke:#333
     style NS fill:#ffffff,color:#000,stroke:#333
+    style SH fill:#ffffff,color:#000,stroke:#333
+    style MR fill:#ffffff,color:#000,stroke:#333
 
     style R1 fill:#e1f5fe,color:#000,stroke:#333
     style MQ fill:#fff3e0,color:#000,stroke:#333

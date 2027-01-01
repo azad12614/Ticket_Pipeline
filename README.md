@@ -37,17 +37,19 @@ POST /tickets
 
 ## Stack
 
-| Layer      | Technology                   |
-| ---------- | ---------------------------- |
-| Runtime    | Node.js + TypeScript (ESM)   |
-| HTTP       | Express 5                    |
-| Database   | PostgreSQL                   |
-| Queue      | AWS SQS (LocalStack in dev)  |
-| AI Gateway | Portkey (provider fallback)  |
-| Real-time  | Socket.io + PG LISTEN/NOTIFY |
-| Validation | Zod                          |
-| Logging    | Pino                         |
-| Tests      | Vitest                       |
+| Layer       | Technology                           |
+| ----------- | ------------------------------------ |
+| Runtime     | Node.js + TypeScript (ESM)           |
+| HTTP        | Express 5 + Helmet                   |
+| Database    | PostgreSQL                           |
+| Queue       | AWS SQS (AWS SDK v3, LocalStack dev) |
+| AI Gateway  | Portkey (provider fallback)          |
+| Real-time   | Socket.io + PG LISTEN/NOTIFY         |
+| Validation  | Zod                                  |
+| Logging     | Pino                                 |
+| IDs         | UUID v7                              |
+| Tests       | Vitest + Supertest                   |
+| Lint/format | ESLint + Prettier                    |
 
 ## Project layout
 
@@ -170,33 +172,43 @@ Request body:
 Response `202` example:
 
 ```json
-{ "id": "uuid", "status": "queued", "createdAt": "ISO8601" }
+{ "ticketId": "uuid", "status": "queued" }
 ```
 
 ### GET /tickets/:id
 
-Returns ticket status and phase outputs. Example shape:
+Returns ticket status, phase outputs, and events. Example shape:
 
 ```json
 {
-  "id": "uuid",
-  "subject": "string",
+  "ticketId": "uuid",
   "status": "completed",
-  "createdAt": "ISO8601",
   "phases": {
     "triage": {
       "status": "success",
+      "attempts": 1,
       "output": {
         /* triage JSON */
       }
     },
     "draft": {
       "status": "success",
+      "attempts": 1,
       "output": {
         /* draft JSON */
       }
     }
-  }
+  },
+  "events": [
+    {
+      "id": "uuid",
+      "ticket_id": "uuid",
+      "phase": null,
+      "event_type": "ticket_created",
+      "payload": null,
+      "created_at": "ISO8601"
+    }
+  ]
 }
 ```
 
