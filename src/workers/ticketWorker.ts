@@ -5,7 +5,7 @@ import {
   deleteTicketMessage,
   changeMessageVisibility,
 } from '../queues/ticketQueue.ts';
-import { AiService, createPortkeyClient } from '../services/aiService.ts';
+import { createAiServiceFromConfig } from '../services/aiService.ts';
 import type { PhaseResult } from '../services/aiService.ts';
 import { postgresTicketRepo, type TicketRepo } from '../repositories/ticketRepo.ts';
 import { PHASE_NAMES } from '../schemas/phaseSchema.ts';
@@ -28,7 +28,12 @@ export type WorkerDeps = {
   insertEventFn: TicketRepo['insertEvent'];
   changeMessageVisibilityFn: (receiptHandle: string, delaySeconds: number) => Promise<void>;
   deleteMessageFn: (receiptHandle: string) => Promise<void>;
-  processPhaseFn: (ticketId: string, phase: PhaseName, ticket: Ticket, phases: TicketPhase[]) => Promise<PhaseResult>;
+  processPhaseFn: (
+    ticketId: string,
+    phase: PhaseName,
+    ticket: Ticket,
+    phases: TicketPhase[],
+  ) => Promise<PhaseResult>;
   resetStuckPhasesFn: TicketRepo['resetStuckPhases'];
 };
 
@@ -64,7 +69,7 @@ async function handlePhaseError(
   deps: WorkerDeps,
 ): Promise<void> {
   if (phaseError instanceof FatalPhaseError) {
-    logger.error({ err: phaseError, ticketId, phase }, 'Fatal phase error — skipping retry');
+    logger.error({ err: phaseError, ticketId, phase }, 'Fatal phase error, skipping retry');
     const failedPhase = await deps.failPhaseAttemptFn(ticketId, phase, phaseError.message);
     await deps.failTicketFn(ticketId);
     if (failedPhase) {
@@ -111,7 +116,7 @@ async function orchestratePhases(
     if (!nextPhase) {
       await deps.completeTicketFn(ticketId);
       await deps.deleteMessageFn(receiptHandle);
-      logger.info({ ticketId }, 'Ticket completed — all phases done');
+      logger.info({ ticketId }, 'Ticket completed, all phases done');
       return;
     }
 
@@ -124,7 +129,12 @@ async function orchestratePhases(
     logger.info({ ticketId, phase: nextPhase, attempt: phaseClaim.attempts }, 'Phase started');
 
     try {
-      const { output, durationMs, provider } = await deps.processPhaseFn(ticketId, nextPhase, ticket, phases);
+      const { output, durationMs, provider } = await deps.processPhaseFn(
+        ticketId,
+        nextPhase,
+        ticket,
+        phases,
+      );
       await deps.completePhaseSuccessFn(ticketId, nextPhase, output, { durationMs, provider });
       logger.info({ ticketId, phase: nextPhase, durationMs, provider }, 'Phase completed');
     } catch (phaseError) {
@@ -133,7 +143,7 @@ async function orchestratePhases(
     }
   }
 
-  logger.error({ ticketId }, 'Phase loop exceeded max iterations — failing ticket');
+  logger.error({ ticketId }, 'Phase loop exceeded max iterations, failing ticket');
   await deps.failTicketFn(ticketId);
   await deps.deleteMessageFn(receiptHandle);
 }
@@ -165,7 +175,7 @@ export async function processTicketLifecycle(
     return;
   }
 
-  logger.info({ ticketId }, 'Ticket claimed — processing started');
+  logger.info({ ticketId }, 'Ticket claimed, processing started');
 
   try {
     await orchestratePhases(ticketId, existing, receiptHandle, deps);
@@ -185,7 +195,7 @@ export type WorkerHandle = {
 };
 
 export function startTicketWorker(): WorkerHandle {
-  const aiService = new AiService(createPortkeyClient());
+  const aiService = createAiServiceFromConfig();
 
   const deps: WorkerDeps = {
     getTicketByIdFn: postgresTicketRepo.getTicketById.bind(postgresTicketRepo),
@@ -227,7 +237,7 @@ export function startTicketWorker(): WorkerHandle {
         errorCount++;
         const jitter = Math.floor(Math.random() * 300);
         const backoffMs = Math.min(1000 * Math.pow(2, Math.max(0, errorCount - 1)), 30000) + jitter;
-        logger.error({ err: error, backoffMs, errorCount }, 'Worker loop error — backing off');
+        logger.error({ err: error, backoffMs, errorCount }, 'Worker loop error, backing off');
         await new Promise(r => setTimeout(r, backoffMs));
       }
     }

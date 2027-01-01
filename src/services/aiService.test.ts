@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { AiService, type PortkeyClient } from './aiService.ts';
+import {
+  AiService,
+  type AiTarget,
+  type ToolCallClient,
+  type ToolCallResponse,
+} from './aiService.ts';
 import { FatalPhaseError } from '../lib/errors.ts';
 import type { Ticket } from '../schemas/ticketSchema.ts';
 import type { TicketPhase } from '../schemas/phaseSchema.ts';
@@ -26,9 +31,15 @@ const VALID_TRIAGE_ARGS = {
 };
 
 const VALID_DRAFT_ARGS = {
-  customer_reply: 'Thank you for reaching out. We understand how frustrating it can be to be locked out of your account for multiple days. Our account team will investigate and resolve this within 24 hours.',
-  internal_note: 'High priority account access issue. Customer is frustrated. No escalation needed. Route to account-team for credential reset.',
-  next_actions: ['Verify account status in admin panel', 'Check login audit logs', 'Reset credentials if blocked'],
+  customer_reply:
+    'Thank you for reaching out. We understand how frustrating it can be to be locked out of your account for multiple days. Our account team will investigate and resolve this within 24 hours.',
+  internal_note:
+    'High priority account access issue. Customer is frustrated. No escalation needed. Route to account-team for credential reset.',
+  next_actions: [
+    'Verify account status in admin panel',
+    'Check login audit logs',
+    'Reset credentials if blocked',
+  ],
 };
 
 function makeTriagePhase(overrides: Partial<TicketPhase> = {}): TicketPhase {
@@ -45,29 +56,63 @@ function makeTriagePhase(overrides: Partial<TicketPhase> = {}): TicketPhase {
   };
 }
 
-function triageResponse(args: object) {
+function triageResponse(args: object): ToolCallResponse {
   return {
-    choices: [{ message: { tool_calls: [{ type: 'function', function: { name: 'triage_ticket', arguments: JSON.stringify(args) } }] } }],
+    model: 'test-provider',
+    providerHeader: null,
+    choices: [
+      {
+        message: {
+          tool_calls: [
+            {
+              type: 'function',
+              function: { name: 'triage_ticket', arguments: JSON.stringify(args) },
+            },
+          ],
+        },
+      },
+    ],
   };
 }
 
-function draftResponse(args: object) {
+function draftResponse(args: object): ToolCallResponse {
   return {
-    choices: [{ message: { tool_calls: [{ type: 'function', function: { name: 'draft_resolution', arguments: JSON.stringify(args) } }] } }],
+    model: 'test-provider',
+    providerHeader: null,
+    choices: [
+      {
+        message: {
+          tool_calls: [
+            {
+              type: 'function',
+              function: { name: 'draft_resolution', arguments: JSON.stringify(args) },
+            },
+          ],
+        },
+      },
+    ],
   };
 }
 
-function makeFakePortkey(mockCreate: ReturnType<typeof vi.fn>): PortkeyClient {
-  return { chat: { completions: { create: mockCreate } } } as unknown as PortkeyClient;
+function makeTarget(
+  createToolCall: ToolCallClient['createToolCall'],
+  options: { label?: string; model?: string; timeoutMs?: number } = {},
+): AiTarget {
+  return {
+    label: options.label ?? 'test-provider',
+    client: { createToolCall },
+    timeoutMs: options.timeoutMs ?? 1000,
+    ...(options.model !== undefined ? { model: options.model } : {}),
+  };
 }
 
 describe('AiService.triageTicket', () => {
-  let mockCreate: ReturnType<typeof vi.fn>;
+  let mockCreate: ReturnType<typeof vi.fn<ToolCallClient['createToolCall']>>;
   let service: AiService;
 
   beforeEach(() => {
-    mockCreate = vi.fn();
-    service = new AiService(makeFakePortkey(mockCreate));
+    mockCreate = vi.fn<ToolCallClient['createToolCall']>();
+    service = new AiService([makeTarget(mockCreate)]);
   });
 
   it('returns TriageOutput on valid tool call response', async () => {
@@ -79,27 +124,43 @@ describe('AiService.triageTicket', () => {
   });
 
   it('throws FatalPhaseError when choices array is empty', async () => {
-    mockCreate.mockResolvedValueOnce({ choices: [] });
+    mockCreate.mockResolvedValueOnce({ model: 'test', providerHeader: null, choices: [] });
 
     await expect(service.triageTicket(mockTicket)).rejects.toBeInstanceOf(FatalPhaseError);
   });
 
   it('throws FatalPhaseError when response has no tool call', async () => {
-    mockCreate.mockResolvedValueOnce({ choices: [{ message: { tool_calls: [] } }] });
+    mockCreate.mockResolvedValueOnce({
+      model: 'test',
+      providerHeader: null,
+      choices: [{ message: { tool_calls: [] } }],
+    });
 
     await expect(service.triageTicket(mockTicket)).rejects.toBeInstanceOf(FatalPhaseError);
   });
 
   it('throws FatalPhaseError when arguments not valid JSON', async () => {
     mockCreate.mockResolvedValueOnce({
-      choices: [{ message: { tool_calls: [{ type: 'function', function: { name: 'triage_ticket', arguments: 'not-json' } }] } }],
+      model: 'test',
+      providerHeader: null,
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              { type: 'function', function: { name: 'triage_ticket', arguments: 'not-json' } },
+            ],
+          },
+        },
+      ],
     });
 
     await expect(service.triageTicket(mockTicket)).rejects.toBeInstanceOf(FatalPhaseError);
   });
 
   it('throws FatalPhaseError when Zod validation fails', async () => {
-    mockCreate.mockResolvedValueOnce(triageResponse({ ...VALID_TRIAGE_ARGS, category: 'invalid-category' }));
+    mockCreate.mockResolvedValueOnce(
+      triageResponse({ ...VALID_TRIAGE_ARGS, category: 'invalid-category' }),
+    );
 
     await expect(service.triageTicket(mockTicket)).rejects.toBeInstanceOf(FatalPhaseError);
   });
@@ -119,12 +180,12 @@ describe('AiService.triageTicket', () => {
 });
 
 describe('AiService.draftResolution', () => {
-  let mockCreate: ReturnType<typeof vi.fn>;
+  let mockCreate: ReturnType<typeof vi.fn<ToolCallClient['createToolCall']>>;
   let service: AiService;
 
   beforeEach(() => {
-    mockCreate = vi.fn();
-    service = new AiService(makeFakePortkey(mockCreate));
+    mockCreate = vi.fn<ToolCallClient['createToolCall']>();
+    service = new AiService([makeTarget(mockCreate)]);
   });
 
   it('returns DraftOutput using stored triage context', async () => {
@@ -148,11 +209,13 @@ describe('AiService.draftResolution', () => {
   });
 
   it('throws FatalPhaseError when draft Zod validation fails', async () => {
-    mockCreate.mockResolvedValueOnce(draftResponse({ ...VALID_DRAFT_ARGS, customer_reply: 'too short' }));
+    mockCreate.mockResolvedValueOnce(
+      draftResponse({ ...VALID_DRAFT_ARGS, customer_reply: 'too short' }),
+    );
 
-    await expect(
-      service.draftResolution(mockTicket, [makeTriagePhase()]),
-    ).rejects.toBeInstanceOf(FatalPhaseError);
+    await expect(service.draftResolution(mockTicket, [makeTriagePhase()])).rejects.toBeInstanceOf(
+      FatalPhaseError,
+    );
   });
 
   it('propagates network error as plain Error (retryable)', async () => {
@@ -169,13 +232,87 @@ describe('AiService.draftResolution', () => {
   });
 });
 
-describe('AiService.runPhase', () => {
-  let mockCreate: ReturnType<typeof vi.fn>;
+describe('AiService provider fallback', () => {
+  let primaryCreate: ReturnType<typeof vi.fn<ToolCallClient['createToolCall']>>;
+  let localCreate: ReturnType<typeof vi.fn<ToolCallClient['createToolCall']>>;
   let service: AiService;
 
   beforeEach(() => {
-    mockCreate = vi.fn();
-    service = new AiService(makeFakePortkey(mockCreate));
+    primaryCreate = vi.fn<ToolCallClient['createToolCall']>();
+    localCreate = vi.fn<ToolCallClient['createToolCall']>();
+    service = new AiService([
+      makeTarget(primaryCreate, { label: 'portkey', timeoutMs: 30_000 }),
+      makeTarget(localCreate, {
+        label: 'local:llama3.2:3b',
+        model: 'llama3.2:3b',
+        timeoutMs: 120_000,
+      }),
+    ]);
+  });
+
+  it('uses fallback when primary fails with a network error', async () => {
+    primaryCreate.mockRejectedValueOnce(new Error('401 invalid api key'));
+    localCreate.mockResolvedValueOnce(triageResponse(VALID_TRIAGE_ARGS));
+
+    const result = await service.triageTicket(mockTicket);
+
+    expect(result).toMatchObject({ output: VALID_TRIAGE_ARGS });
+    expect(primaryCreate).toHaveBeenCalledTimes(1);
+    expect(localCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: 'triage_ticket',
+        model: 'llama3.2:3b',
+        timeoutMs: 120_000,
+      }),
+    );
+  });
+
+  it('uses fallback when primary returns invalid schema output', async () => {
+    primaryCreate.mockResolvedValueOnce(
+      triageResponse({ ...VALID_TRIAGE_ARGS, category: 'invalid-category' }),
+    );
+    localCreate.mockResolvedValueOnce(triageResponse(VALID_TRIAGE_ARGS));
+
+    const result = await service.triageTicket(mockTicket);
+
+    expect(result).toMatchObject({ output: VALID_TRIAGE_ARGS });
+    expect(localCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not call fallback when primary succeeds', async () => {
+    primaryCreate.mockResolvedValueOnce(triageResponse(VALID_TRIAGE_ARGS));
+
+    await service.triageTicket(mockTicket);
+
+    expect(localCreate).not.toHaveBeenCalled();
+  });
+
+  it('throws the final provider FatalPhaseError when all providers fail validation', async () => {
+    primaryCreate.mockResolvedValueOnce(
+      triageResponse({ ...VALID_TRIAGE_ARGS, escalation: 'false' }),
+    );
+    localCreate.mockResolvedValueOnce(
+      triageResponse({ ...VALID_TRIAGE_ARGS, escalation: 'false' }),
+    );
+
+    await expect(service.triageTicket(mockTicket)).rejects.toBeInstanceOf(FatalPhaseError);
+  });
+
+  it('throws the final provider network error when all providers fail', async () => {
+    primaryCreate.mockRejectedValueOnce(new Error('Portkey down'));
+    localCreate.mockRejectedValueOnce(new Error('Ollama down'));
+
+    await expect(service.triageTicket(mockTicket)).rejects.toThrow('Ollama down');
+  });
+});
+
+describe('AiService.runPhase', () => {
+  let mockCreate: ReturnType<typeof vi.fn<ToolCallClient['createToolCall']>>;
+  let service: AiService;
+
+  beforeEach(() => {
+    mockCreate = vi.fn<ToolCallClient['createToolCall']>();
+    service = new AiService([makeTarget(mockCreate)]);
   });
 
   it("routes 'triage' through triageTicket", async () => {
@@ -195,6 +332,9 @@ describe('AiService.runPhase', () => {
   });
 
   it('throws for unknown phase', async () => {
-    await expect(service.runPhase(TICKET_ID, 'unknown' as 'triage', mockTicket, [])).rejects.toThrow();
+    await expect(
+      // @ts-expect-error testing unknown phase at runtime
+      service.runPhase(TICKET_ID, 'unknown', mockTicket, []),
+    ).rejects.toThrow();
   });
 });

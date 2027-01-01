@@ -8,19 +8,44 @@ import { triageOutputSchema } from '../schemas/triageSchema.ts';
 import type { Ticket } from '../schemas/ticketSchema.ts';
 import type { TicketPhase } from '../schemas/phaseSchema.ts';
 
-export type PortkeyClient = InstanceType<typeof PortkeyModule.Portkey>;
+type PortkeyClient = InstanceType<typeof PortkeyModule.Portkey>;
 
 type CreateParams = Parameters<PortkeyClient['chat']['completions']['create']>[0];
 type ChatMessages = NonNullable<CreateParams['messages']>;
 type ChatTool = NonNullable<CreateParams['tools']>[number];
 
-type PortkeyResponse = {
+export type ToolCallResponse = {
   model?: string;
-  getHeaders?: () => Record<string, string> | null | undefined;
+  providerHeader: string | null;
+  choices: Array<{
+    message?: {
+      tool_calls?: Array<{
+        type: string;
+        function: { name: string; arguments: string };
+      }>;
+    };
+  }>;
 };
 
-function resolveProvider(response: PortkeyResponse): string {
-  return response.model ?? response.getHeaders?.()?.['x-portkey-provider'] ?? 'unknown';
+export type ToolCallClient = {
+  createToolCall: (input: {
+    messages: ChatMessages;
+    tool: ChatTool;
+    toolName: string;
+    model?: string;
+    timeoutMs: number;
+  }) => Promise<ToolCallResponse>;
+};
+
+export type AiTarget = {
+  label: string;
+  client: ToolCallClient;
+  model?: string;
+  timeoutMs: number;
+};
+
+function resolveProvider(response: ToolCallResponse, fallbackLabel: string): string {
+  return response.model ?? response.providerHeader ?? fallbackLabel;
 }
 
 type PhaseName = TicketPhase['phase'];
@@ -29,10 +54,75 @@ export type PhaseResult = { output: unknown; durationMs: number; provider: strin
 
 type PhaseHandler = (ticket: Ticket, phases: TicketPhase[]) => Promise<PhaseResult>;
 
-export function createPortkeyClient(): PortkeyClient {
+function createPortkeyClient(): PortkeyClient {
   const apiKey = config.portkey.apiKey;
   if (!apiKey) throw new Error('PORTKEY_API_KEY is not configured');
   return new PortkeyModule.Portkey({ apiKey, config: config.portkey.config });
+}
+
+function createSdkToolCallClient(client: PortkeyClient): ToolCallClient {
+  return {
+    async createToolCall({
+      messages,
+      tool,
+      toolName,
+      model,
+      timeoutMs,
+    }): Promise<ToolCallResponse> {
+      const params: CreateParams = {
+        messages,
+        tools: [tool],
+        tool_choice: { type: 'function', function: { name: toolName } },
+        ...(model !== undefined ? { model } : {}),
+      };
+      const response = await client.chat.completions.create(
+        { ...params, stream: false },
+        { timeout: timeoutMs },
+      );
+      const firstToolCall = response.choices[0]?.message?.tool_calls?.[0];
+      const toolCalls =
+        firstToolCall && firstToolCall.type === 'function'
+          ? [
+              {
+                type: 'function',
+                function: {
+                  name: firstToolCall.function.name,
+                  arguments: firstToolCall.function.arguments,
+                },
+              },
+            ]
+          : [];
+
+      return {
+        ...(response.model !== undefined ? { model: response.model } : {}),
+        providerHeader: response.getHeaders?.()?.['x-portkey-provider'] ?? null,
+        choices: response.choices.length === 0 ? [] : [{ message: { tool_calls: toolCalls } }],
+      };
+    },
+  };
+}
+
+export function createAiServiceFromConfig(): AiService {
+  const targets: AiTarget[] = [];
+
+  if (config.portkey.apiKey) {
+    targets.push({
+      label: 'portkey',
+      client: createSdkToolCallClient(createPortkeyClient()),
+      timeoutMs: 30_000,
+    });
+  }
+
+  if (config.llm.baseUrl && config.llm.model) {
+    targets.push({
+      label: `local:${config.llm.model}`,
+      client: createSdkToolCallClient(new PortkeyModule.Portkey({ baseURL: config.llm.baseUrl })),
+      model: config.llm.model,
+      timeoutMs: 120_000,
+    });
+  }
+
+  return new AiService(targets);
 }
 
 const TRIAGE_TOOL: ChatTool = {
@@ -93,7 +183,7 @@ const DRAFT_TOOL: ChatTool = {
         internal_note: {
           type: 'string',
           description:
-            'Internal note for the support agent: reasoning behind the draft, edge cases, handling nuances, or anything not captured in the structured triage fields. Do not repeat category, priority, or escalation — those are already stored.',
+            'Internal note for the support agent: reasoning behind the draft, edge cases, handling nuances, or anything not captured in the structured triage fields. Do not repeat category, priority, or escalation. Those are already stored.',
         },
         next_actions: {
           type: 'array',
@@ -109,18 +199,19 @@ const DRAFT_TOOL: ChatTool = {
 };
 
 export class AiService {
-  private readonly portkey: PortkeyClient;
+  private readonly targets: AiTarget[];
   private readonly phaseHandlers: Record<PhaseName, PhaseHandler>;
 
-  constructor(portkey: PortkeyClient) {
-    this.portkey = portkey;
+  constructor(targets: AiTarget[]) {
+    if (targets.length === 0) throw new Error('At least one AI provider is required');
+    this.targets = targets;
     this.phaseHandlers = {
-      triage: (ticket) => this.triageTicket(ticket),
+      triage: ticket => this.triageTicket(ticket),
       draft: (ticket, phases) => this.draftResolution(ticket, phases),
     } satisfies Record<PhaseName, PhaseHandler>;
   }
 
-  private async callPortkeyTool<T>(
+  private async callTool<T>(
     messages: ChatMessages,
     tool: ChatTool,
     toolName: string,
@@ -128,44 +219,62 @@ export class AiService {
     label: string,
   ): Promise<{ output: T; durationMs: number; provider: string }> {
     const start = Date.now();
-    const response = await this.portkey.chat.completions.create(
-      { messages, tools: [tool], tool_choice: { type: 'function', function: { name: toolName } } },
-      { timeout: 30_000 },
-    );
-    const durationMs = Date.now() - start;
-    const provider = resolveProvider(response);
+    let lastError: unknown;
 
-    if (!response.choices.length) {
-      throw new FatalPhaseError(`Empty choices in ${label} response`);
-    }
-    const toolCall = response.choices[0]?.message?.tool_calls?.[0];
-    if (!toolCall || toolCall.type !== 'function') {
-      throw new FatalPhaseError(`No tool call in ${label} response`);
+    for (const [index, target] of this.targets.entries()) {
+      try {
+        const response = await target.client.createToolCall({
+          messages,
+          tool,
+          toolName,
+          timeoutMs: target.timeoutMs,
+          ...(target.model !== undefined ? { model: target.model } : {}),
+        });
+        const provider = resolveProvider(response, target.label);
+
+        if (!response.choices.length) {
+          throw new FatalPhaseError(`Empty choices in ${label} response`);
+        }
+        const toolCall = response.choices[0]?.message?.tool_calls?.[0];
+        if (!toolCall || toolCall.type !== 'function') {
+          throw new FatalPhaseError(`No tool call in ${label} response`);
+        }
+
+        let raw: unknown;
+        try {
+          raw = JSON.parse(toolCall.function.arguments);
+        } catch {
+          throw new FatalPhaseError(`${label} response arguments not valid JSON`);
+        }
+
+        const parsed = schema.safeParse(raw);
+        if (!parsed.success) {
+          throw new FatalPhaseError(`${label} output failed validation: ${parsed.error.message}`);
+        }
+
+        return { output: parsed.data, durationMs: Date.now() - start, provider };
+      } catch (error) {
+        lastError = error;
+        const nextTarget = this.targets[index + 1];
+        if (!nextTarget) throw error;
+        logger.warn(
+          { err: error, label, provider: target.label, fallback: nextTarget.label },
+          'AI provider failed; trying fallback',
+        );
+      }
     }
 
-    let raw: unknown;
-    try {
-      raw = JSON.parse(toolCall.function.arguments);
-    } catch {
-      throw new FatalPhaseError(`${label} response arguments not valid JSON`);
-    }
-
-    const parsed = schema.safeParse(raw);
-    if (!parsed.success) {
-      throw new FatalPhaseError(`${label} output failed validation: ${parsed.error.message}`);
-    }
-
-    return { output: parsed.data, durationMs, provider };
+    throw lastError ?? new Error('AI call failed');
   }
 
   async triageTicket(ticket: Ticket): Promise<PhaseResult> {
     logger.info({ ticketId: ticket.id }, 'AI triage started');
-    const result = await this.callPortkeyTool(
+    const result = await this.callTool(
       [
         {
           role: 'system',
           content:
-            'You are a support ticket triage system. Analyze the ticket and call triage_ticket with structured output. Classify strictly from allowed enum values — do not invent categories. Summary must be one sentence, factual, under 300 characters.',
+            'You are a support ticket triage system. Analyze the ticket and call triage_ticket with structured output. Classify strictly from allowed enum values. Do not invent categories. Use a real JSON boolean for escalation. Summary must be one sentence, factual, under 300 characters.',
         },
         {
           role: 'user',
@@ -177,13 +286,17 @@ export class AiService {
       triageOutputSchema,
       'triage',
     );
-    logger.info({ ticketId: ticket.id, durationMs: result.durationMs, provider: result.provider }, 'AI triage complete');
+    logger.info(
+      { ticketId: ticket.id, durationMs: result.durationMs, provider: result.provider },
+      'AI triage complete',
+    );
     return result;
   }
 
   async draftResolution(ticket: Ticket, phases: TicketPhase[]): Promise<PhaseResult> {
     const triagePhase = phases.find(p => p.phase === 'triage' && p.status === 'success');
-    if (!triagePhase) throw new FatalPhaseError(`Triage output not available for ticket ${ticket.id}`);
+    if (!triagePhase)
+      throw new FatalPhaseError(`Triage output not available for ticket ${ticket.id}`);
 
     const triageParsed = triageOutputSchema.safeParse(triagePhase.output);
     if (!triageParsed.success) {
@@ -191,12 +304,12 @@ export class AiService {
     }
 
     logger.info({ ticketId: ticket.id }, 'AI draft started');
-    const result = await this.callPortkeyTool(
+    const result = await this.callTool(
       [
         {
           role: 'system',
           content:
-            'You are a support ticket resolution specialist. Draft a response using the triage analysis. Customer reply must be warm, professional, and address the specific issue. Internal note must provide agent-specific reasoning, nuances, or edge cases not captured in the structured triage fields — do not repeat category, priority, or escalation verbatim. Next actions must be specific and actionable (1–5 items).',
+            'You are a support ticket resolution specialist. Call the draft_resolution tool with structured output. Do not reply with plain text. Use the triage analysis. Customer reply must be warm, professional, and address the specific issue. Internal note must provide agent-specific reasoning, nuances, or edge cases not captured in the structured triage fields. Do not repeat category, priority, or escalation verbatim. Next actions must be specific and actionable (1 to 5 items).',
         },
         {
           role: 'user',
@@ -208,11 +321,19 @@ export class AiService {
       draftOutputSchema,
       'draft',
     );
-    logger.info({ ticketId: ticket.id, durationMs: result.durationMs, provider: result.provider }, 'AI draft complete');
+    logger.info(
+      { ticketId: ticket.id, durationMs: result.durationMs, provider: result.provider },
+      'AI draft complete',
+    );
     return result;
   }
 
-  async runPhase(ticketId: string, phase: PhaseName, ticket: Ticket, phases: TicketPhase[]): Promise<PhaseResult> {
+  async runPhase(
+    ticketId: string,
+    phase: PhaseName,
+    ticket: Ticket,
+    phases: TicketPhase[],
+  ): Promise<PhaseResult> {
     return this.phaseHandlers[phase](ticket, phases);
   }
 }

@@ -117,6 +117,7 @@ Copy from `.env.example` and set values appropriate for your environment. Import
 - `PORT` — HTTP port (default 3000)
 - `SQS_QUEUE_URL` / `SQS_ENDPOINT` — for LocalStack or AWS
 - `PORTKEY_API_KEY` / `PORTKEY_CONFIG` — Portkey credentials
+- `LLM_BASE_URL` / `LLM_MODEL`: optional OpenAI-compatible endpoint, for example Ollama. Set both together. Ticket tries this endpoint when Portkey is not configured or when a Portkey call fails.
 
 ## Testing & local workflows
 
@@ -215,7 +216,7 @@ Event types include `ticket_created`, `phase_started`, `phase_completed`, `phase
 
 ## AI pipeline
 
-AI calls are routed through Portkey which can fall back across providers. Zod schemas validate AI outputs; validation failures are treated as fatal for a phase (no retry). Transient network/5xx errors are retried with exponential backoff.
+AI calls are routed through Portkey which can fall back across providers. When Portkey is not configured or a Portkey call fails, Ticket falls back to the local OpenAI-compatible endpoint when `LLM_BASE_URL` and `LLM_MODEL` are set. Zod schemas validate AI outputs; validation failures on the final provider are treated as fatal for a phase (no retry). Transient network/5xx errors are retried with exponential backoff.
 
 Phases:
 
